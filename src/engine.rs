@@ -2,7 +2,10 @@
 //! result readback. One round:
 //!   advance nonce -> Merkle root of A -> commitment -> noise(A) -> pack/prepare A
 //!   -> zero hit count -> mining kernel -> copy nonce signal + root_A -> D2H.
-use crate::cuda::{DevBuf, Event, Graph, HostBuf, Stream};
+//! Kernel 780 runs a round as consecutive chunks of whole SM waves. Before each chunk a one-thread
+//! mark kernel copies the host stop request to the device; a stopped chunk returns at once, so
+//! `stop(true)` ends the rounds in flight within one chunk. Hits of completed chunks stay valid.
+use crate::cuda::{DevBuf, Event, Graph, HostBuf, MappedWords, Stream};
 use crate::kernels::Kernels;
 use crate::protocol::{Kernel, MiningJob, Profile, M, N, RANK};
 use anyhow::{ensure, Result};
@@ -27,6 +30,8 @@ struct Slot {
 
 pub struct Snapshot {
     pub sequence: u64,
+    /// Share of the round's tiles that ran (1.0 unless stopped early).
+    pub done: f64,
     pub groups: Vec<u32>,
     pub overflow: u32,
     pub signal: [u8; 64],
@@ -47,6 +52,11 @@ pub struct Engine {
     key_b: DevBuf,
     nonce: DevBuf,
     nonce_siblings: DevBuf,
+    /// Host-mapped words: 0 = stop request, 1 = chunks started (progress).
+    ctl: MappedWords,
+    dstop: DevBuf,
+    /// Tile ranges of the chunks of one round (kernel 780).
+    chunks: Vec<(i32, i32)>,
     eal: DevBuf,
     ear: DevBuf,
     ebl: DevBuf,
@@ -62,8 +72,16 @@ fn rc(code: i32, what: &str) -> Result<()> {
 
 impl Engine {
     pub fn new(profile: Profile, depth: usize, capacity: usize) -> Result<Self> {
+        Self::with_chunks(profile, depth, capacity, chunk_waves())
+    }
+
+    /// `waves` whole SM waves per chunk (0: one chunk per round).
+    pub fn with_chunks(profile: Profile, depth: usize, capacity: usize, waves: usize) -> Result<Self> {
         ensure!((2..=4).contains(&depth) && capacity >= 1, "ring depth 2..4 and positive hit capacity required");
         let k = profile.k;
+        let tiles = profile.tiles() as i32;
+        let per = if waves == 0 { tiles } else { (crate::cuda::current_sms()? as usize).saturating_mul(waves).min(tiles as usize) as i32 };
+        let chunks = (0..tiles).step_by(per as usize).map(|t| (t, (t + per).min(tiles))).collect();
         let support = crate::kernels::get()?;
         let ops = match profile.kernel {
             Kernel::K780 => Operands::Lean {
@@ -83,7 +101,8 @@ impl Engine {
                     pairs_b: DevBuf::new(k * 2)?,
                 },
         };
-        let result_bytes = (capacity + 1) * 4 + 96;
+        // count, tiles, hit ids, then nonce signal (64) and root_A (32).
+        let result_bytes = (capacity + 2) * 4 + 96;
         let slots = (0..depth)
             .map(|_| Ok(Slot { graph: None, result: DevBuf::new(result_bytes)?, host: HostBuf::new(result_bytes)?, event: Event::new()?, pending: false, sequence: 0 }))
             .collect::<Result<Vec<_>>>()?;
@@ -101,6 +120,9 @@ impl Engine {
             key_b: DevBuf::new(32)?,
             nonce: DevBuf::new(8)?,
             nonce_siblings: DevBuf::new(crate::proof::ProofCache::nonce_sibling_bytes(&profile))?,
+            ctl: MappedWords::new(2)?,
+            dstop: DevBuf::filled(4, 0)?,
+            chunks,
             eal: DevBuf::new(M * RANK)?,
             ear: DevBuf::new(k * RANK)?,
             ebl: DevBuf::new(k * RANK)?,
@@ -171,23 +193,30 @@ impl Engine {
     fn mine(&self, slot: &Slot) -> Result<()> {
         let (s, k) = (self.s(), self.profile.k as i32);
         let count = slot.result.p();
-        let ids = (slot.result.ptr + 4) as *mut c_void;
-        self.stream.memset(slot.result.ptr, 0, 4)?;
+        let tiles = (slot.result.ptr + 4) as *mut c_void;
+        let ids = (slot.result.ptr + 8) as *mut c_void;
+        self.stream.memset(slot.result.ptr, 0, 8)?;
         let sp = self.support;
         unsafe {
             match &self.ops {
-                Operands::Lean { packed_a, packed_b, packed_ia, packed_ib, .. } => rc(
-                    (sp.k780)(packed_a.p(), packed_b.p(), packed_ia.p(), packed_ib.p(), M as i32, N as i32, k,
-                        self.key_a.p(), self.target.p(), count, ids, self.capacity as i32, s),
-                    "kernel 780",
-                )?,
+                Operands::Lean { packed_a, packed_b, packed_ia, packed_ib, .. } => {
+                    rc((sp.k780_pairs)(packed_ia.p(), packed_ib.p(), k, s), "kernel 780 pairs")?;
+                    for &(t0, t1) in &self.chunks {
+                        rc((sp.mark)(self.ctl.p(0), self.dstop.p(), tiles, self.ctl.p(1), t1 - t0, s), "chunk mark")?;
+                        rc(
+                            (sp.k780_chunk)(packed_a.p(), packed_b.p(), M as i32, N as i32, k, self.key_a.p(), self.target.p(), count, ids,
+                                self.capacity as i32, self.dstop.p(), t0, t1, s),
+                            "kernel 780",
+                        )?;
+                    }
+                }
                 Operands::Dense { an, bn, .. } => rc(
                     (sp.k448)(an.p(), bn.p(), self.key_a.p(), self.target.p(), count, ids, self.capacity as i32, s),
                     "kernel 448",
                 )?,
             }
         }
-        let meta = slot.result.ptr + (self.capacity as u64 + 1) * 4;
+        let meta = slot.result.ptr + (self.capacity as u64 + 2) * 4;
         self.stream.copy_d2d(meta, self.signal_ptr(), 64)?;
         self.stream.copy_d2d(meta + 64, self.root_a.ptr, 32)
     }
@@ -235,6 +264,32 @@ impl Engine {
         self.slots.len()
     }
 
+    /// Stop request for the rounds in flight (kernel 780): every chunk not yet started returns at once.
+    /// Clear it only with no round in flight.
+    pub fn stop(&self, on: bool) {
+        self.ctl.set(0, on as u32);
+    }
+    pub fn stopped(&self) -> bool {
+        self.ctl.get(0) != 0
+    }
+    /// Chunks started so far (monotonic; kernel 780).
+    pub fn progress(&self) -> u32 {
+        self.ctl.get(1)
+    }
+    /// Chunks per round (1 for kernel 448).
+    pub fn chunks(&self) -> usize {
+        match self.ops {
+            Operands::Lean { .. } => self.chunks.len(),
+            Operands::Dense { .. } => 1,
+        }
+    }
+    /// True when round `i` has finished (non-blocking).
+    pub fn ready(&self, i: usize) -> Result<bool> {
+        let slot = &self.slots[i];
+        ensure!(slot.pending, "GPU slot {i} empty");
+        slot.event.done()
+    }
+
     pub fn launch(&mut self, i: usize) -> Result<()> {
         let bytes = self.slots[i].result.bytes;
         let slot = &self.slots[i];
@@ -252,17 +307,24 @@ impl Engine {
 
     pub fn collect(&mut self, i: usize) -> Result<Snapshot> {
         let cap = self.capacity;
+        let round_tiles = match self.ops {
+            Operands::Lean { .. } => Some(self.profile.tiles() as f64),
+            Operands::Dense { .. } => None,
+        };
         let slot = &mut self.slots[i];
         ensure!(slot.pending, "GPU slot {i} empty");
         slot.event.sync()?;
         slot.pending = false;
         let raw = slot.host.slice();
         let count = u32::from_le_bytes(raw[..4].try_into().unwrap());
+        let tiles = u32::from_le_bytes(raw[4..8].try_into().unwrap());
         let n = (count as usize).min(cap);
-        let groups = (0..n).map(|j| u32::from_le_bytes(raw[4 + 4 * j..8 + 4 * j].try_into().unwrap())).collect();
-        let meta = &raw[(cap + 1) * 4..];
+        let groups = (0..n).map(|j| u32::from_le_bytes(raw[8 + 4 * j..12 + 4 * j].try_into().unwrap())).collect();
+        let meta = &raw[(cap + 2) * 4..];
+        let done = round_tiles.map(|t| tiles as f64 / t).unwrap_or(1.0);
         Ok(Snapshot {
             sequence: slot.sequence,
+            done,
             groups,
             overflow: count.saturating_sub(cap as u32),
             signal: meta[..64].try_into().unwrap(),
@@ -273,8 +335,15 @@ impl Engine {
 
 impl Drop for Engine {
     fn drop(&mut self) {
+        // Error paths (including the thermal guard) must also cancel queued chunks.
+        self.stop(true);
         let _ = self.stream.sync();
     }
+}
+
+/// Whole SM waves per chunk of kernel 780 (BPM_CHUNK_WAVES, default 16; 0 = one chunk per round).
+fn chunk_waves() -> usize {
+    std::env::var("BPM_CHUNK_WAVES").ok().and_then(|v| v.parse().ok()).unwrap_or(16)
 }
 
 #[cfg(test)]
@@ -283,6 +352,66 @@ mod tests {
     use crate::proof::ProofCache;
     use crate::protocol::hex;
     use serde_json::json;
+
+    /// Stop a pipelined ring, drain all slots, then resume without losing accounting/proofs.
+    #[test]
+    #[ignore = "requires an idle Blackwell GPU and coordinated thermal/power controls"]
+    fn gpu_chunk_stop_regression() -> Result<()> {
+        let _device = crate::cuda::Device::open(0)?;
+        for k in [16384, 65536] {
+            let p = Profile::new(Kernel::K780, k)?;
+            let job = crate::test_job(p)?;
+            for depth in [2, 4] {
+                let mut e = Engine::with_chunks(p, depth, 4096, 1)?;
+                let (heap, root_b) = e.set_job(&job, 7)?;
+                let cache = ProofCache::new(p, heap, job.key, root_b)?;
+                // A pre-stopped round must count no work and find no shares.
+                e.stop(true);
+                e.launch(0)?;
+                let empty = e.collect(0)?;
+                ensure!(empty.done == 0.0 && empty.groups.is_empty(), "pre-stopped round ran");
+                e.stop(false);
+                let start = e.progress();
+                for slot in 0..depth { e.launch(slot)?; }
+                let began = std::time::Instant::now();
+                while e.progress().wrapping_sub(start) < 2 && !e.ready(0)? {
+                    ensure!(began.elapsed().as_secs() < 5, "no chunk progress");
+                    std::thread::yield_now();
+                }
+                let stopping = std::time::Instant::now();
+                e.stop(true);
+                let mut work = 0.0;
+                let mut proofs = 0;
+                for slot in 0..depth {
+                    let s = e.collect(slot)?;
+                    ensure!(s.overflow == 0 && (0.0..=1.0).contains(&s.done), "invalid partial accounting");
+                    work += s.done;
+                    for &g in &s.groups {
+                        crate::proof::verify(&job, &cache.proof(g, &s.signal, &s.root_a)?)?;
+                        proofs += 1;
+                    }
+                }
+                ensure!(work > 0.0 && work < depth as f64, "stop did not truncate ring: {work}");
+                let drain_ms = stopping.elapsed().as_secs_f64() * 1000.0;
+                e.stop(false); // Only after ALL slots are drained.
+                for slot in 0..depth { e.launch(slot)?; }
+                for slot in 0..depth {
+                    let s = e.collect(slot)?;
+                    ensure!(s.done == 1.0 && s.overflow == 0, "resumed round incomplete");
+                    for &g in s.groups.iter().take(3) {
+                        crate::proof::verify(&job, &cache.proof(g, &s.signal, &s.root_a)?)?;
+                    }
+                }
+                // Exercise error-path cleanup with graphs still referencing mapped control words.
+                for slot in 0..depth { e.launch(slot)?; }
+                let dropping = std::time::Instant::now();
+                drop(e);
+                println!("CHUNK_STOP={}", json!({"k":k,"depth":depth,"work":work,"proofs":proofs,"drain_ms":drain_ms,
+                    "drop_ms":dropping.elapsed().as_secs_f64()*1000.0}));
+            }
+        }
+        Ok(())
+    }
 
     /// Run explicitly on a trusted Blackwell GPU, never on hosted CI. Sorted hit IDs,
     /// roots and serialized proofs form an exact before/after regression fixture.
@@ -322,7 +451,7 @@ mod tests {
                     safe()?;
                     let slot = round % engine.depth();
                     let mut snap = engine.collect(slot)?;
-                    ensure!(snap.overflow == 0, "regression fixture overflowed");
+                    ensure!(snap.overflow == 0 && snap.done == 1.0, "regression fixture overflowed or incomplete");
                     snap.groups.sort_unstable();
                     let mut proof_hashes = Vec::new();
                     for &group in snap.groups.iter().take(3) {

@@ -11,7 +11,11 @@ static LIBRARY: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/libpearlkernel
 
 pub struct Kernels {
     _handle: *mut c_void,
-    pub k780: unsafe extern "C" fn(C, C, C, C, c_int, c_int, c_int, C, C, P, P, c_int, P) -> c_int,
+    /// Chunked kernel 780: pair preparation, then tile ranges with a device stop word.
+    pub k780_pairs: unsafe extern "C" fn(C, C, c_int, P) -> c_int,
+    pub k780_chunk: unsafe extern "C" fn(C, C, c_int, c_int, c_int, C, C, P, P, c_int, C, c_int, c_int, P) -> c_int,
+    /// (host stop, device stop, tiles, progress, tile count, stream)
+    pub mark: unsafe extern "C" fn(C, P, P, P, c_int, P) -> c_int,
     pub k448: unsafe extern "C" fn(C, C, C, C, P, P, c_int, P) -> c_int,
     pub merkle_init: unsafe extern "C" fn(C, P, c_int, P) -> c_int,
     pub merkle_root: unsafe extern "C" fn(C, C, C, P, c_int, P) -> c_int,
@@ -67,7 +71,9 @@ impl Kernels {
         let h = open()?;
         Ok(Kernels {
             _handle: h,
-            k780: sym(h, "pm_k780_launch")?,
+            k780_pairs: sym(h, "pm_k780_launch_pairs")?,
+            k780_chunk: sym(h, "pm_k780_launch_chunk")?,
+            mark: sym(h, "pm_mark")?,
             k448: sym(h, "pm_k448_launch")?,
             merkle_init: sym(h, "pm_merkle_init")?,
             merkle_root: sym(h, "pm_merkle_root")?,

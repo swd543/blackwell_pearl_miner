@@ -68,6 +68,7 @@ Blackwell GPU and are not run on GitHub-hosted runners. No Windows artifacts are
 ```
 
 `--self-test` mines a fixed job offline and verifies the resulting proofs for every kernel profile.
+It also checks kernel 780 chunked rounds against one-launch rounds and tests early stopping.
 
 | Option | Meaning |
 |---|---|
@@ -86,8 +87,8 @@ Blackwell GPU and are not run on GitHub-hosted runners. No Windows artifacts are
 | `--priority PATH` | Yield the GPU to a program, see below |
 | `--background` | Yield the GPU to every other program that computes on it |
 
-`--help` lists all options. Stop the miner with Ctrl+C; it finishes the rounds in flight and
-waits for outstanding pool acknowledgements. A second Ctrl+C exits immediately.
+`--help` lists all options. Stop the miner with Ctrl+C; it stops the rounds in flight (kernel 780:
+after the running chunk) and waits for outstanding pool acknowledgements. A second Ctrl+C exits immediately.
 
 For power-limit restoration, pass only a trusted local policy helper, for example
 `--restore-power-limit-script ./scripts/power-limit.sh`. That helper allows only 250 W and 300 W
@@ -123,8 +124,12 @@ types.
 ### Kernel profiles
 
 * **Kernel 780** (default) works on packed rank-128 noise factors and needs about 0.5 GiB of GPU
-  memory. It uses K = 65536, or K = 16384 with `--priority` or `--background` (shorter rounds). Long-K proofs are
+  memory. It uses K = 65536, or K = 16384 with `--priority` or `--background`. Long-K proofs are
   only accepted by pools that negotiate gzip-compressed proofs.
+  Rounds run as consecutive chunks of 16 SM waves. A host stop request lets remaining chunks
+  return without mining when work becomes stale, a priority program needs the GPU, or on shutdown.
+  Hits from completed chunks remain valid; counted work includes only tiles that ran.
+  `BPM_CHUNK_WAVES=N` sets chunk size (default 16; 0 = one chunk per round).
   Each round, the K columns inside every 128-column block are reordered to avoid shared-memory bank conflicts
   in the operand rebuild (bit-identical results, about +1 % at a fixed power limit).
 * **Kernel 448** works on dense prepared operands with K = 4096 and needs about 0.8 GiB. If the
@@ -144,7 +149,7 @@ example an inference server that keeps its model in GPU memory. While a process 
 file, or started by it, computes on the GPU, the miner pauses; it resumes after
 `--priority-resume-delay` seconds without GPU activity (default 10).
 
-GPU activity is detected when the miner's own rounds slow down by more than
+GPU activity is detected when the miner's own rounds (kernel 780: the chunks of a round) slow down by more than
 `--priority-slowdown` percent (default 20) while a priority process is using CPU time, or when
 NVML reports at least `--priority-util` percent SM utilisation (default 5) for a priority
 process. CPU load alone never pauses mining. No special privileges are required; processes of
@@ -155,18 +160,29 @@ naming it: the miner runs only while nobody else computes on the GPU. Processes 
 hold GPU memory (an idle inference server, a desktop) do not pause mining. The three
 `--priority-*` options tune this mode as well.
 
+## Upstream integration
+
+Chunked kernel 780 rounds are selectively ported from upstream
+[`f5ee8eb`](https://github.com/pushsoftnow/blackwell_pearl_miner/commit/f5ee8eb86d7a811d483956e92822a268eca4532e).
+The chunk/control protocol and mining loop follow upstream. This Linux-only fork keeps its
+single-kernel ABI (no tuning-variant dispatcher), compact nonce-sibling cache and removed
+index buffers, dashboard/history, and 250 W mining / 300 W yielded-or-stopped power policy.
+Unlike upstream v0.3.0, background/priority mode retains the validated **K = 16384** default;
+`--k 65536` remains opt-in pending local performance and handover measurements. The external
+production launcher's below-78°C start gate and the configured 88°C cutoff are unchanged.
+
 ## Tests
 
 ```bash
-cargo test --release
+cargo test --release -- --test-threads=1
 ./target/release/bpm --self-test
 ```
 
-An additional ignored GPU regression test covers all five profiles, both certificate
-versions, ring-slot reuse and job replacement:
+Ignored GPU regression tests cover all five profiles, both certificate versions, ring-slot
+reuse, job replacement, early stop/drain/resume and cleanup with work in flight:
 
 ```bash
-cargo test --release gpu_round_regression -- --ignored --nocapture --test-threads=1
+cargo test --release engine::tests::gpu_ -- --ignored --nocapture --test-threads=1
 ```
 
 Run GPU tests only on a trusted idle Blackwell GPU with coordinated power/thermal controls
