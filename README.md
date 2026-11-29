@@ -13,7 +13,7 @@ Every share is checked with the official Pearl verifier (`zk-pow`) before it is 
 git clone --recursive https://github.com/swd543/blackwell_pearl_miner.git
 cd blackwell_pearl_miner
 cargo build --release
-./target/release/bpm --pool prl-eu.kryptex.network:7048 --wallet YOUR_KRYPTEX_ID --worker rig1
+./target/release/bpm --pool stratum+ssl://prl-eu.kryptex.network:8048 --require-tls --wallet YOUR_KRYPTEX_ID --worker rig1
 ```
 
 Replace `YOUR_KRYPTEX_ID` with your Kryptex account ID (it starts with `krx`) and `rig1` with
@@ -64,7 +64,7 @@ Blackwell GPU and are not run on GitHub-hosted runners. No Windows artifacts are
 
 ```bash
 ./target/release/bpm --self-test
-./target/release/bpm --pool HOST:PORT --wallet ADDRESS_OR_ACCOUNT --worker NAME
+./target/release/bpm --pool stratum+ssl://HOST:PORT --require-tls --wallet ADDRESS_OR_ACCOUNT --worker NAME
 ```
 
 `--self-test` mines a fixed job offline and verifies the resulting proofs for every kernel profile.
@@ -72,7 +72,8 @@ It also checks kernel 780 chunked rounds against one-launch rounds and tests ear
 
 | Option | Meaning |
 |---|---|
-| `--pool HOST:PORT` | Pearl Stratum endpoint |
+| `--pool URL` | `HOST:PORT`, `stratum+tcp://HOST:PORT`, or `stratum+ssl://HOST:PORT` (TLS) |
+| `--require-tls` | Reject a plaintext endpoint before starting the GPU; recommended for production |
 | `--wallet`, `--worker` | Credentials sent to the pool |
 | `--seconds N` | Stop after N seconds (default: unlimited) |
 | `--device N` | CUDA device ordinal (default 0) |
@@ -120,6 +121,26 @@ No history is written to disk, so it starts fresh when the miner restarts. Event
 most 128 KiB from the existing JSONL log when a stats request arrives, omits the startup row, and
 returns only a small allowlist of formatted event
 types.
+
+### Encrypted pool connections (TLS)
+
+Use `--pool stratum+ssl://prl-eu.kryptex.network:8048 --require-tls` for Kryptex Europe.
+[Kryptex documents](https://pool.kryptex.com/en/articles/pearl-miners-en) port 8048 for SSL
+on its Pearl pool hosts. Keep the hostname, not a hardcoded IP, for certificate validation.
+
+TLS encrypts and integrity-protects authorization and submitted shares, and verifies the pool's
+certificate chain, validity and hostname against embedded Mozilla roots using rustls/ring.
+Authorization is sent only after verification. A failed handshake never falls back to plaintext;
+reconnect retries the same configured endpoint. There is no insecure/skip-verification option.
+`--require-tls` also prevents accidental plaintext configuration. TLS 1.2 and 1.3 are supported;
+OpenSSL is not required. Keep the system clock accurate and update/rebuild the embedded
+`webpki-roots` dependency as needed; changing the OS root store alone does not refresh it.
+
+Bare `HOST:PORT` and `stratum+tcp://` remain explicit plaintext compatibility modes when
+`--require-tls` is absent. Multiple pools, failover and pool-directed redirects are not implemented
+by this selective TLS port. The LAN HTTP dashboard is unchanged and is **not encrypted by pool TLS**.
+Network observers can still see the destination IP and traffic timing; the pool itself sees mining
+messages. This does not protect a compromised host/pool or hide blockchain transactions.
 
 ### Kernel profiles
 
@@ -173,6 +194,12 @@ Background/priority mode also follows upstream's **K = 65536** default after loc
 joule at 250 W, with 12 MiB more process VRAM and no demonstrated thermal improvement.
 Live vLLM handover and power transitions passed; `--k 16384` remains available.
 The external production launcher's below-78°C start gate and configured 88°C cutoff are unchanged.
+
+TLS transport is selectively adapted from upstream
+[`f371218`](https://github.com/pushsoftnow/blackwell_pearl_miner/commit/f37121830ea6c8eba9d1031d90c71f0f0af33479),
+without its failover, dead-connection or platform changes. The fork adds a strict production TLS
+guard, URI validation, bounded/cancellable handshake and security tests. See
+[transport validation](docs/tls-transport-validation.md) for scope and deployment evidence.
 
 ## Tests
 

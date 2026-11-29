@@ -24,9 +24,12 @@ use zk_pow::api::proof::IncompleteBlockHeader;
 #[derive(Parser)]
 #[command(name = "bpm", version, about = "PearlHash pool miner for NVIDIA Blackwell GPUs (compute capability 12.0)")]
 struct Cli {
-    /// Pearl Stratum endpoint HOST:PORT
+    /// Pearl Stratum endpoint: HOST:PORT, stratum+tcp://HOST:PORT, or stratum+ssl://HOST:PORT (TLS)
     #[arg(long)]
     pool: Option<String>,
+    /// Require a TLS pool endpoint; reject plaintext configuration before starting the GPU
+    #[arg(long)]
+    require_tls: bool,
     /// Payout address or pool account
     #[arg(long)]
     wallet: Option<String>,
@@ -198,6 +201,8 @@ fn main() -> Result<()> {
     });
     let profile = Profile::new(kernel, k)?;
     let Some(pool) = cli.pool else { bail!("--pool HOST:PORT is required (or use --self-test)") };
+    let endpoint = pool::Endpoint::parse(&pool)?;
+    ensure!(!cli.require_tls || endpoint.tls, "--require-tls requires stratum+ssl://HOST:PORT (no plaintext fallback)");
     let Some(wallet) = cli.wallet else { bail!("--wallet is required") };
     ensure!((1.0..=1000.0).contains(&cli.priority_slowdown), "--priority-slowdown must be 1..1000 percent");
     ensure!(cli.hit_capacity >= 1 && (1..=1024).contains(&cli.queue_size) && (1..=16).contains(&cli.max_inflight), "invalid --hit-capacity, --queue-size or --max-inflight");

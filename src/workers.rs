@@ -159,7 +159,8 @@ pub fn network_worker(state: Arc<State>, rx: Receiver<Option<VerifiedShare>>, cf
         let session = (|| -> Result<bool> {
             let mut pool = Pool::connect(&cfg.endpoint, &cfg.wallet, &cfg.worker, &state.abort)?;
             *state.compression.lock().unwrap() = Some(pool.compression().into());
-            log.event("authorized", json!({"endpoint":cfg.endpoint,"worker":cfg.worker,"proof_compression":pool.compression()}));
+            log.event("authorized", json!({"endpoint":cfg.endpoint,"worker":cfg.worker,"proof_compression":pool.compression(),
+                "tls":pool.is_tls(),"tls_version":pool.tls_version(),"tls_cipher_suite":pool.tls_cipher_suite()}));
             for j in pool.take_announcements() {
                 log.event("job", json!({"job_id":j.job_id,"cert_version":j.cert_version}));
             }

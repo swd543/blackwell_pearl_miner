@@ -45,7 +45,8 @@ pub fn format_event(row: &Value) -> String {
             s(row, "endpoint"), s(row, "wallet"), s(row, "worker"), clean(row["log_path"].as_str().unwrap_or(""), 1024)
         ),
         "authorized" => format!(
-            "{p}Pool connected | worker {} | {}",
+            "{p}Pool connected | {} | worker {} | {}",
+            if row["tls"] == true { format!("{} (certificate verified)", s(row, "tls_version")) } else { "PLAINTEXT TCP".into() },
             s(row, "worker"),
             if row["proof_compression"] == "gzip" { "gzip proofs" } else { "uncompressed proofs" }
         ),

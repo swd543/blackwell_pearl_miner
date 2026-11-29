@@ -1,5 +1,9 @@
 # K16384 versus K65536: local comparison (2026-11-29)
 
+This records the K-default experiment before the later
+[TLS transport port](tls-transport-validation.md). The dependency discussion and
+executable hashes below refer to that earlier scope, not the current TLS-enabled build.
+
 ## Decision
 
 Adopt upstream's **K65536 default for kernel 780 in background/priority mode**.

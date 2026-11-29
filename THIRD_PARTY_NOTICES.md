@@ -86,6 +86,9 @@ Certain files within this repository are subject to separate licensing terms:
 
 Fetched by cargo (see Cargo.lock) under their own licenses: MIT, Apache-2.0, BSD-2/3-Clause,
 ISC, Zlib, CC0-1.0, Unlicense, Unicode-3.0 (in dual- or multi-licensed form). None is copyleft-only.
+TLS uses `rustls` with `ring` (Apache-2.0 AND ISC, plus parts derived from OpenSSL/BoringSSL under
+permissive licenses) and Mozilla root certificates from `webpki-roots` (CDLA-Permissive-2.0).
+`rcgen` (MIT OR Apache-2.0) generates ephemeral certificates for local tests only.
 
 ## NVIDIA CUDA
 
