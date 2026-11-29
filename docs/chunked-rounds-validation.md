@@ -1,5 +1,9 @@
 # Selective chunked-round port: local validation (2026-11-29)
 
+This records the initial port, which retained K16384. The subsequent
+[K-profile comparison](k-profile-comparison.md) validated and adopted the upstream K65536
+background default. The initial measurements and binary hashes below remain historical.
+
 ## Scope and upstream provenance
 
 Ported from upstream `f5ee8eb86d7a811d483956e92822a268eca4532e`

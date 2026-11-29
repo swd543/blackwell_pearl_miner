@@ -194,9 +194,6 @@ fn main() -> Result<()> {
     let default_profile = cli.variant.is_none() && cli.k.is_none();
     let k = cli.k.unwrap_or(match kernel {
         Kernel::K448 => 4096,
-        // Fork policy: retain the validated background K until long-K handover is benchmarked.
-        // Chunked rounds now allow early stop for either K (upstream defaults to 65536).
-        Kernel::K780 if !cli.priority.is_empty() || cli.background => 16384,
         Kernel::K780 => 65536,
     });
     let profile = Profile::new(kernel, k)?;

@@ -124,8 +124,9 @@ types.
 ### Kernel profiles
 
 * **Kernel 780** (default) works on packed rank-128 noise factors and needs about 0.5 GiB of GPU
-  memory. It uses K = 65536, or K = 16384 with `--priority` or `--background`. Long-K proofs are
-  only accepted by pools that negotiate gzip-compressed proofs.
+  memory. It uses K = 65536, including with `--priority` or `--background` (upstream default).
+  Use `--k 16384` to opt into the shorter-K profile. Long-K proofs are only accepted by
+  pools that negotiate gzip-compressed proofs.
   Rounds run as consecutive chunks of 16 SM waves. A host stop request lets remaining chunks
   return without mining when work becomes stale, a priority program needs the GPU, or on shutdown.
   Hits from completed chunks remain valid; counted work includes only tiles that ran.
@@ -167,9 +168,11 @@ Chunked kernel 780 rounds are selectively ported from upstream
 The chunk/control protocol and mining loop follow upstream. This Linux-only fork keeps its
 single-kernel ABI (no tuning-variant dispatcher), compact nonce-sibling cache and removed
 index buffers, dashboard/history, and 250 W mining / 300 W yielded-or-stopped power policy.
-Unlike upstream v0.3.0, background/priority mode retains the validated **K = 16384** default;
-`--k 65536` remains opt-in pending local performance and handover measurements. The external
-production launcher's below-78°C start gate and the configured 88°C cutoff are unchanged.
+Background/priority mode also follows upstream's **K = 65536** default after local
+[profile comparison](docs/k-profile-comparison.md): about 0.8% better measured compute per
+joule at 250 W, with 12 MiB more process VRAM and no demonstrated thermal improvement.
+Live vLLM handover and power transitions passed; `--k 16384` remains available.
+The external production launcher's below-78°C start gate and configured 88°C cutoff are unchanged.
 
 ## Tests
 
