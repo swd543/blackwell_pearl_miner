@@ -154,6 +154,9 @@ messages. This does not protect a compromised host/pool or hide blockchain trans
   `BPM_CHUNK_WAVES=N` sets chunk size (default 16; 0 = one chunk per round).
   Each round, the K columns inside every 128-column block are reordered to avoid shared-memory bank conflicts
   in the operand rebuild (bit-identical results, about +1 % at a fixed power limit).
+  Kernel 780 is also compiled in several placement variants (`kernels/variants.txt`);
+  `--tune` times them on this GPU, mines with the fastest and caches the result, see
+  [kernel tuning](#kernel-tuning). `--self-test` checks every variant reports the default's hits.
 * **Kernel 448** works on dense prepared operands with K = 4096 and needs about 0.8 GiB. If the
   pool does not negotiate gzip proofs, the miner switches to this profile automatically.
 
@@ -182,13 +185,37 @@ naming it: the miner runs only while nobody else computes on the GPU. Processes 
 hold GPU memory (an idle inference server, a desktop) do not pause mining. The three
 `--priority-*` options tune this mode as well.
 
+### Kernel tuning
+
+Kernel 780 is compiled in several variants listed in [`kernels/variants.txt`](kernels/variants.txt):
+placements of the operand stores/loads (`K780_P0..P7`, `K780_PL`, `K780_MID` knobs of
+`kernels/kernel780.cu`) and ptxas optimisation levels. Which one is fastest depends on the GPU,
+the CUDA toolkit that built it and the power limit; the defaults were measured best on an
+RTX PRO 4500, so another Blackwell card may prefer a different variant.
+
+Started with `--tune`, every variant is checked against the default (identical hits on the
+fixed self-test job) and timed on this GPU, interleaved round by round so clock and temperature
+drift hit all variants alike. The fastest valid variant is used and remembered per GPU, driver,
+build, K and power limit in `$XDG_CACHE_HOME/bpm/tune.json` and reused on later starts as long
+as those stay the same. `--tune` measures again, `--no-tune` ignores a stored result,
+`--kernel-variant NAME` picks one without measuring, `--tune-seconds N` sets the measuring
+budget (default 40) and `--tune-only` runs the tuning (or shows the stored result) and exits.
+With `--priority` or `--background` the tuning is skipped while another process computes on the
+GPU, so a shared-GPU measurement is never distorted. A variant replaces the default only when
+it is faster beyond twice its measuring error and by at least 0.05 %.
+
+[`tools/tune-wizard.py`](tools/tune-wizard.py) (optional, Linux) searches for new variants on
+your GPU and writes a report under `tuning/results/`; upstream collects such reports so every
+user's miner can pick them in its own tuning. See [docs/kernel-tuning-port.md](docs/kernel-tuning-port.md)
+for the port scope and the measured result on this machine.
+
 ## Upstream integration
 
 Chunked kernel 780 rounds are selectively ported from upstream
 [`f5ee8eb`](https://github.com/pushsoftnow/blackwell_pearl_miner/commit/f5ee8eb86d7a811d483956e92822a268eca4532e).
 The chunk/control protocol and mining loop follow upstream. This Linux-only fork keeps its
-single-kernel ABI (no tuning-variant dispatcher), compact nonce-sibling cache and removed
-index buffers, dashboard/history, and 250 W mining / 300 W yielded-or-stopped power policy.
+compact nonce-sibling cache and removed index buffers, dashboard/history, and 250 W mining /
+300 W yielded-or-stopped power policy.
 Background/priority mode also follows upstream's **K = 65536** default after local
 [profile comparison](docs/k-profile-comparison.md): about 0.8% better measured compute per
 joule at 250 W, with 12 MiB more process VRAM and no demonstrated thermal improvement.
@@ -200,6 +227,13 @@ TLS transport is selectively adapted from upstream
 without its failover, dead-connection or platform changes. The fork adds a strict production TLS
 guard, URI validation, bounded/cancellable handshake and security tests. See
 [transport validation](docs/tls-transport-validation.md) for scope and deployment evidence.
+
+Kernel-780 variant tuning is selectively ported from upstream
+[`fd42725`](https://github.com/pushsoftnow/blackwell_pearl_miner/commit/fd42725368988a4674278f2d8bfb3ea4f3cb4eb3),
+without its Windows support, pool failover or the FP8 experimental kernel, and without
+upstream's reverted Merkle/index changes (this fork keeps its compact sibling cache and no
+index buffers). See [kernel tuning port](docs/kernel-tuning-port.md) for scope, the host
+compiler fix and the measured result on this GPU.
 
 ## Tests
 

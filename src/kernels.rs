@@ -9,11 +9,40 @@ type C = *const c_void;
 
 static LIBRARY: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/libpearlkernels.so"));
 
+include!(concat!(env!("OUT_DIR"), "/variants.rs"));
+
+pub type K780Fn = unsafe extern "C" fn(C, C, C, C, c_int, c_int, c_int, C, C, P, P, c_int, P) -> c_int;
+/// Chunked kernel 780: pairs of the round (ia, ib, k, stream), then tile ranges
+/// (basA, basB, m, n, k, key, bound, count, hits, cap, stop word, tile0, tile1, stream).
+pub type K780PairsFn = unsafe extern "C" fn(C, C, c_int, P) -> c_int;
+pub type K780ChunkFn = unsafe extern "C" fn(C, C, c_int, c_int, c_int, C, C, P, P, c_int, C, c_int, c_int, P) -> c_int;
+
+/// FNV-1a hash of the embedded library: identifies the build in the tuning cache.
+pub fn library_hash() -> String {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for &b in LIBRARY {
+        h = (h ^ b as u64).wrapping_mul(0x100000001b3);
+    }
+    format!("{h:016x}")
+}
+
+static SELECTED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Use kernel 780 variant `i` (index into VARIANTS) for all graphs captured from now on.
+pub fn select(i: usize) {
+    assert!(i < VARIANTS.len());
+    SELECTED.store(i, std::sync::atomic::Ordering::Relaxed);
+}
+pub fn selected() -> usize {
+    SELECTED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 pub struct Kernels {
     _handle: *mut c_void,
-    /// Chunked kernel 780: pair preparation, then tile ranges with a device stop word.
-    pub k780_pairs: unsafe extern "C" fn(C, C, c_int, P) -> c_int,
-    pub k780_chunk: unsafe extern "C" fn(C, C, c_int, c_int, c_int, C, C, P, P, c_int, C, c_int, c_int, P) -> c_int,
+    /// Kernel 780 variants (kernels/variants.txt); launch, pair preparation and chunked tiles.
+    pub k780_variants: Vec<K780Fn>,
+    pub k780_pairs: Vec<K780PairsFn>,
+    pub k780_chunk: Vec<K780ChunkFn>,
     /// (host stop, device stop, tiles, progress, tile count, stream)
     pub mark: unsafe extern "C" fn(C, P, P, P, c_int, P) -> c_int,
     pub k448: unsafe extern "C" fn(C, C, C, C, P, P, c_int, P) -> c_int,
@@ -71,8 +100,9 @@ impl Kernels {
         let h = open()?;
         Ok(Kernels {
             _handle: h,
-            k780_pairs: sym(h, "pm_k780_launch_pairs")?,
-            k780_chunk: sym(h, "pm_k780_launch_chunk")?,
+            k780_variants: (0..VARIANTS.len()).map(|i| sym(h, &format!("pm_k780_launch_{i}"))).collect::<Result<_>>()?,
+            k780_pairs: (0..VARIANTS.len()).map(|i| sym(h, &format!("pm_k780_launch_{i}_pairs"))).collect::<Result<_>>()?,
+            k780_chunk: (0..VARIANTS.len()).map(|i| sym(h, &format!("pm_k780_launch_{i}_chunk"))).collect::<Result<_>>()?,
             mark: sym(h, "pm_mark")?,
             k448: sym(h, "pm_k448_launch")?,
             merkle_init: sym(h, "pm_merkle_init")?,

@@ -43,6 +43,11 @@ ln -sfn "$TOOLKIT_ROOT/include" "$CUDA_HOME/include"
 ln -sfn /tmp/libcuda.so "$CUDA_HOME/lib64/stubs/libcuda.so"
 ln -sfn /tmp/libcuda.so "$CUDA_HOME/lib64/stubs/libcuda.so.1"
 export CUDA_HOME NVCC
+# nvcc rejects host compilers newer than it supports; prefer an older supported g++/gcc
+# when the distro default is too new (Debian 12/13, Fedora, Arch rolling all ship newer ones).
+for c in /usr/bin/g++-14 /usr/bin/g++-13 /usr/bin/g++-12 /usr/bin/g++-11; do
+  [[ -x "$c" ]] && { export CXX="$c"; break; }
+done
 export LD_LIBRARY_PATH="$CUDA_HOME/lib64/stubs${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 export CARGO_HOME=/tmp/cargo-home RUSTUP_HOME=/tmp/rustup-home
 export PATH="$CARGO_HOME/bin:$PATH"

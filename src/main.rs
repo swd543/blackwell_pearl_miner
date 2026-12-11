@@ -11,6 +11,7 @@ mod priority;
 mod proof;
 mod protocol;
 mod state;
+mod tune;
 mod web;
 mod workers;
 
@@ -108,10 +109,25 @@ struct Cli {
     /// Offline self-test: mine a fixed job and verify proofs with the official verifier
     #[arg(long)]
     self_test: bool,
+    /// Time all kernel 780 variants on this GPU, mine with the fastest and store the result
+    #[arg(long, alias = "retune")]
+    tune: bool,
+    /// Ignore a stored tuning result and use the default kernel variant
+    #[arg(long, conflicts_with_all = ["tune", "kernel_variant"])]
+    no_tune: bool,
+    /// Use this kernel variant (name from kernels/variants.txt) without tuning
+    #[arg(long, value_name = "NAME", conflicts_with = "tune")]
+    kernel_variant: Option<String>,
+    /// Measuring time budget of --tune in seconds (default 40)
+    #[arg(long, default_value_t = 40.0)]
+    tune_seconds: f64,
+    /// Run the kernel tuning (or show its stored result; with --tune always measure) and exit
+    #[arg(long)]
+    tune_only: bool,
 }
 
 /// Self-test job: fixed header, block target (frequent hits at these dimensions).
-fn test_job(profile: Profile) -> Result<MiningJob> {
+pub(crate) fn test_job(profile: Profile) -> Result<MiningJob> {
     let nbits = 0x1c00ffff;
     let header = IncompleteBlockHeader { version: 0, prev_block: [0; 32], merkle_root: std::array::from_fn(|i| i as u8), timestamp: 1792738800, nbits };
     let raw = primitive_types::U256::from(nbits & 0x7fffff) << (8 * ((nbits >> 24) - 3));
@@ -119,6 +135,20 @@ fn test_job(profile: Profile) -> Result<MiningJob> {
 }
 
 fn self_test(device: i32) -> Result<()> {
+    self_test_proofs(device)?;
+    // Every compiled variant of kernel 780 must report exactly the default's hits.
+    let support = kernels::get()?;
+    let profile = Profile::new(Kernel::K780, 65536)?;
+    let m = tune::measure(profile, &support.k780_variants, 0.0, 3, 3, &|| false, &mut |_, _| {})?;
+    let names = tune::variant_names();
+    let bad: Vec<&str> = names.iter().zip(&m.valid).filter(|(_, ok)| !**ok).map(|(n, _)| n.as_str()).collect();
+    ensure!(bad.is_empty(), "kernel 780 variants with wrong results: {}", bad.join(", "));
+    println!("kernel 780: {} variants agree with the default ({} hits compared)", m.valid.len(), m.hits);
+    println!("self-test passed");
+    Ok(())
+}
+
+fn self_test_proofs(device: i32) -> Result<()> {
     let dev = cuda::Device::open(device)?;
     let info = dev.info()?;
     ensure!(info.capability == (12, 0), "the kernels are built for compute capability 12.0 (found {} with {}.{})", info.name, info.capability.0, info.capability.1);
@@ -143,7 +173,7 @@ fn self_test(device: i32) -> Result<()> {
             chunk_test(p, &job)?;
         }
     }
-    println!("self-test passed");
+    println!("proofs verified for every kernel profile");
     Ok(())
 }
 
@@ -186,8 +216,20 @@ fn chunk_test(p: Profile, job: &MiningJob) -> Result<()> {
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
+    ensure!(!cli.tune || !cli.no_tune, "--tune and --no-tune conflict");
+    ensure!(cli.tune_seconds >= 0.0, "--tune-seconds must not be negative");
     if cli.self_test {
         return self_test(cli.device);
+    }
+    if cli.tune_only {
+        return tune_only(cli.device, cli.k.unwrap_or(65536), &tune::Options {
+            tune: cli.tune,
+            if_missing: true,
+            disabled: cli.no_tune,
+            force: cli.kernel_variant.clone(),
+            seconds: cli.tune_seconds,
+            progress: true,
+        });
     }
     let kernel = match cli.variant {
         None | Some(780) => Kernel::K780,
@@ -236,8 +278,27 @@ fn main() -> Result<()> {
         log_path,
         nonce_start: None,
         reconnect_seconds: cli.reconnect_seconds,
+        tune: tune::Options {
+            tune: cli.tune,
+            if_missing: false,
+            disabled: cli.no_tune,
+            force: cli.kernel_variant.clone(),
+            seconds: cli.tune_seconds,
+            progress: false,
+        },
     })?;
     std::process::exit(code);
+}
+
+/// --tune-only: tuning (or the stored result), then exit.
+fn tune_only(device: i32, k: usize, opts: &tune::Options) -> Result<()> {
+    let dev = cuda::Device::open(device)?;
+    let info = dev.info()?;
+    ensure!(info.capability == (12, 0), "the kernels are built for compute capability 12.0 (found {} with {}.{})", info.name, info.capability.0, info.capability.1);
+    let profile = Profile::new(Kernel::K780, k)?;
+    tune::choose(&info.name, profile, None, opts, false, &|| false, &|event, row| println!("{event} {}", serde_json::to_string(&row).unwrap_or_default()))?;
+    println!("tune_only passed");
+    Ok(())
 }
 
 fn stamp() -> String {

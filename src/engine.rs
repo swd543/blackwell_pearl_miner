@@ -6,7 +6,7 @@
 //! mark kernel copies the host stop request to the device; a stopped chunk returns at once, so
 //! `stop(true)` ends the rounds in flight within one chunk. Hits of completed chunks stay valid.
 use crate::cuda::{DevBuf, Event, Graph, HostBuf, MappedWords, Stream};
-use crate::kernels::Kernels;
+use crate::kernels::{self, K780Fn, Kernels};
 use crate::protocol::{Kernel, MiningJob, Profile, M, N, RANK};
 use anyhow::{ensure, Result};
 use std::ffi::c_void;
@@ -200,11 +200,11 @@ impl Engine {
         unsafe {
             match &self.ops {
                 Operands::Lean { packed_a, packed_b, packed_ia, packed_ib, .. } => {
-                    rc((sp.k780_pairs)(packed_ia.p(), packed_ib.p(), k, s), "kernel 780 pairs")?;
+                    rc((sp.k780_pairs[kernels::selected()])(packed_ia.p(), packed_ib.p(), k, s), "kernel 780 pairs")?;
                     for &(t0, t1) in &self.chunks {
                         rc((sp.mark)(self.ctl.p(0), self.dstop.p(), tiles, self.ctl.p(1), t1 - t0, s), "chunk mark")?;
                         rc(
-                            (sp.k780_chunk)(packed_a.p(), packed_b.p(), M as i32, N as i32, k, self.key_a.p(), self.target.p(), count, ids,
+                            (sp.k780_chunk[kernels::selected()])(packed_a.p(), packed_b.p(), M as i32, N as i32, k, self.key_a.p(), self.target.p(), count, ids,
                                 self.capacity as i32, self.dstop.p(), t0, t1, s),
                             "kernel 780",
                         )?;
@@ -258,6 +258,38 @@ impl Engine {
         let mut root_b = [0u8; 32];
         self.root_b.download(&mut root_b)?;
         Ok((heap, root_b))
+    }
+
+    /// Kernel tuning: one launch of kernel 780 variant `f` on the operands of the last round
+    /// (nothing advances, so repeated calls see the same input). Requires no round in flight.
+    /// Returns (kernel milliseconds, hit count, sorted hit ids).
+    pub fn time_k780(&self, f: K780Fn) -> Result<(f32, u32, Vec<u32>)> {
+        let Operands::Lean { packed_a, packed_b, packed_ia, packed_ib, .. } = &self.ops else {
+            anyhow::bail!("kernel timing needs kernel 780");
+        };
+        ensure!(self.slots.iter().all(|s| !s.pending), "kernel timing with rounds in flight");
+        let (s, k) = (self.s(), self.profile.k as i32);
+        let slot = &self.slots[0];
+        let (start, end) = (Event::timed()?, Event::timed()?);
+        self.stream.memset(slot.result.ptr, 0, 8)?;
+        start.record(&self.stream)?;
+        unsafe {
+            rc(
+                f(packed_a.p(), packed_b.p(), packed_ia.p(), packed_ib.p(), M as i32, N as i32, k, self.key_a.p(), self.target.p(),
+                    slot.result.p(), (slot.result.ptr + 8) as *mut c_void, self.capacity as i32, s),
+                "kernel 780 (timing)",
+            )?;
+        }
+        end.record(&self.stream)?;
+        self.stream.copy_d2h(slot.host.ptr, slot.result.ptr, (self.capacity + 2) * 4)?;
+        self.stream.sync()?;
+        let ms = end.since(&start)?;
+        let raw = slot.host.slice();
+        let count = u32::from_le_bytes(raw[..4].try_into().unwrap());
+        let n = (count as usize).min(self.capacity);
+        let mut ids: Vec<u32> = (0..n).map(|j| u32::from_le_bytes(raw[8 + 4 * j..12 + 4 * j].try_into().unwrap())).collect();
+        ids.sort_unstable();
+        Ok((ms, count, ids))
     }
 
     pub fn depth(&self) -> usize {
