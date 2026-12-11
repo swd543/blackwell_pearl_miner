@@ -24,8 +24,15 @@ esac
 
 # Install a pinned NVIDIA CUDA 13.5 compiler/toolkit component set. This is build-only;
 # the published binary uses the host's NVIDIA driver at runtime.
+# Use a Python older than 3.15: the CUDA 13.5.37 wheels lay out nvvm/bin/cicc under a
+# version-specific site-packages path that breaks with Fedora 45's default Python 3.15
+# (nvcc then fails with "cicc: No such file or directory").
+PYBIN=python3
+for c in python3.14 python3.13 python3.12 python3.11; do
+  command -v "$c" >/dev/null 2>&1 && { PYBIN="$c"; break; }
+done
 VENV=/tmp/cuda-build-venv
-python3 -m venv "$VENV"
+"$PYBIN" -m venv "$VENV"
 "$VENV/bin/python" -m pip install --disable-pip-version-check --no-cache-dir \
   nvidia-cuda-nvcc==13.5.37 \
   nvidia-cuda-runtime==13.5.37 \
