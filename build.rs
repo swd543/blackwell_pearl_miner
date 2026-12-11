@@ -4,6 +4,8 @@
 //! so the on-GPU tuning (src/tune.rs) can pick the fastest placement for this GPU/build.
 //! Host compiler: $CCBIN (or $MINER_NVCC_CCBIN), default $CXX then $CC; nvcc rejects GNU hosts
 //! newer than it supports, so a pinned older g++ avoids -allow-unsupported-compiler.
+//! BPM_NVCC_ALLOW_UNSUPPORTED_COMPILER=1 passes that flag instead (CI on rolling distros whose
+//! default gcc is newer than nvcc supports; device code still comes from the pinned nvcc/cicc).
 use std::{env, fmt::Write as _, fs, path::PathBuf, process::Command};
 
 fn find_host_compiler() -> Option<PathBuf> {
@@ -68,7 +70,7 @@ fn main() {
     let ccb = find_host_compiler();
     let pearl = root.join("third_party/pearl/miner/pearl-gemm");
     let cutlass = pearl.join("third_party/cutlass/include");
-    for var in ["CUDA_HOME", "CUDA_PATH", "NVCC", "CCBIN", "MINER_NVCC_CCBIN", "CXX", "CC"] {
+    for var in ["CUDA_HOME", "CUDA_PATH", "NVCC", "CCBIN", "MINER_NVCC_CCBIN", "CXX", "CC", "BPM_NVCC_ALLOW_UNSUPPORTED_COMPILER"] {
         println!("cargo:rerun-if-env-changed={var}");
     }
     println!("cargo:rerun-if-changed=kernels");
@@ -88,7 +90,10 @@ fn main() {
     if cccl.is_dir() {
         includes.push(format!("-I{}", cccl.display()));
     }
-    let common = ["-O3", "-std=c++20", "--expt-relaxed-constexpr", "-gencode=arch=compute_120a,code=sm_120a", "-Xcompiler", "-fPIC"];
+    let mut common: Vec<String> = ["-O3", "-std=c++20", "--expt-relaxed-constexpr", "-gencode=arch=compute_120a,code=sm_120a", "-Xcompiler", "-fPIC"].map(String::from).to_vec();
+    if env::var("BPM_NVCC_ALLOW_UNSUPPORTED_COMPILER").map(|v| v == "1").unwrap_or(false) {
+        common.push("-allow-unsupported-compiler".into());
+    }
     let mut units: Vec<(String, &str, Vec<String>)> = vec![
         ("kernel448".into(), "kernel448", vec!["--ptxas-options=-O3".into()]),
         ("support".into(), "support", vec![]),
@@ -110,7 +115,7 @@ fn main() {
                 if let Some(ccb) = &ccb {
                     cmd.arg("-ccbin").arg(ccb);
                 }
-                cmd.args(common).args(extra).args(&includes).arg("-c").arg(root.join(format!("kernels/{src}.cu"))).arg("-o").arg(out.join(format!("{obj}.o")));
+                cmd.args(&common).args(extra).args(&includes).arg("-c").arg(root.join(format!("kernels/{src}.cu"))).arg("-o").arg(out.join(format!("{obj}.o")));
                 (obj.clone(), cmd.spawn().unwrap_or_else(|e| panic!("cannot run {}: {e}", nvcc.display())))
             })
             .collect();

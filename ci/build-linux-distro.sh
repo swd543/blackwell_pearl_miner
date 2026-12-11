@@ -24,15 +24,8 @@ esac
 
 # Install a pinned NVIDIA CUDA 13.5 compiler/toolkit component set. This is build-only;
 # the published binary uses the host's NVIDIA driver at runtime.
-# Use a Python older than 3.15: the CUDA 13.5.37 wheels lay out nvvm/bin/cicc under a
-# version-specific site-packages path that breaks with Fedora 45's default Python 3.15
-# (nvcc then fails with "cicc: No such file or directory").
-PYBIN=python3
-for c in python3.14 python3.13 python3.12 python3.11; do
-  command -v "$c" >/dev/null 2>&1 && { PYBIN="$c"; break; }
-done
 VENV=/tmp/cuda-build-venv
-"$PYBIN" -m venv "$VENV"
+python3 -m venv "$VENV"
 "$VENV/bin/python" -m pip install --disable-pip-version-check --no-cache-dir \
   nvidia-cuda-nvcc==13.5.37 \
   nvidia-cuda-runtime==13.5.37 \
@@ -41,6 +34,13 @@ VENV=/tmp/cuda-build-venv
 NVCC=$(find "$VENV" -type f -name nvcc -print -quit)
 [[ -x "$NVCC" ]] || { echo 'CUDA 13.5 nvcc was not installed' >&2; exit 1; }
 TOOLKIT_ROOT=$(dirname "$(dirname "$NVCC")")
+# Fedora's pip can split the nvidia/cu13 wheel tree across lib/ and lib64/ site-packages,
+# leaving nvcc unable to resolve its relative nvvm/bin/cicc. Relink any missing component.
+for d in nvvm include lib cccl bin; do
+  [[ -e "$TOOLKIT_ROOT/$d" ]] && continue
+  alt=$(find "$VENV" -type d -path "*/nvidia/cu13/$d" -print -quit 2>/dev/null || true)
+  [[ -n "$alt" ]] && ln -sfn "$alt" "$TOOLKIT_ROOT/$d"
+done
 
 # build.rs expects a CUDA_HOME-style tree and a link-time libcuda stub. Reuse the
 # official NVIDIA CUDA image's stub; it is never included in the release archive.
@@ -56,6 +56,9 @@ for c in /usr/bin/g++-14 /usr/bin/g++-13 /usr/bin/g++-12 /usr/bin/g++-11; do
   [[ -x "$c" ]] && { export CXX="$c"; break; }
 done
 export LD_LIBRARY_PATH="$CUDA_HOME/lib64/stubs${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+# Rolling distros (Fedora 45+, Arch) may ship a gcc newer than nvcc 13.5 supports; the flag
+# only relaxes that version check (device code still comes from the pinned nvcc/cicc/ptxas).
+export BPM_NVCC_ALLOW_UNSUPPORTED_COMPILER=1
 export CARGO_HOME=/tmp/cargo-home RUSTUP_HOME=/tmp/rustup-home
 export PATH="$CARGO_HOME/bin:$PATH"
 curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | \
